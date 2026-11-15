@@ -1,26 +1,6 @@
 --- a/ov8856.c
 +++ b/ov8856.c
-@@ -2082,9 +2082,6 @@
- 	struct ov8856 *ov8856 = to_ov8856(sd);
- 	int ret;
- 
--	if (is_acpi_node(dev_fwnode(dev)))
--		return 0;
--
- 	ret = clk_prepare_enable(ov8856->xvclk);
- 	if (ret < 0) {
- 		dev_err(dev, "failed to enable xvclk\n");
-@@ -2120,9 +2117,6 @@
- 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
- 	struct ov8856 *ov8856 = to_ov8856(sd);
- 
--	if (is_acpi_node(dev_fwnode(dev)))
--		return 0;
--
- 	gpiod_set_value_cansleep(ov8856->reset_gpio, 1);
- 	regulator_bulk_disable(ARRAY_SIZE(ov8856_supply_names),
- 			       ov8856->supplies);
-@@ -2187,8 +2181,11 @@
+@@ -2181,8 +2181,11 @@
  	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY)
  		fmt->format = *v4l2_subdev_state_get_format(sd_state,
  							    fmt->pad);
@@ -33,19 +13,9 @@
  
  	mutex_unlock(&ov8856->mutex);
  
-@@ -2293,7 +2290,8 @@
- 		dev_warn(dev, "external clock rate %u is unsupported",
- 			 xvclk_rate);
- 
--	if (!is_acpi_node(fwnode)) {
-+	{
-+		/* X12 patch: use the INT3472-provided reset GPIO and regulators on ACPI too */
- 		ov8856->reset_gpio = devm_gpiod_get_optional(dev, "reset",
- 							     GPIOD_OUT_LOW);
- 		if (IS_ERR(ov8856->reset_gpio))
-@@ -2309,9 +2307,11 @@
- 			return ret;
- 	}
+@@ -2300,9 +2303,11 @@
+ 	if (ret)
+ 		return ret;
  
 +	/* X12 patch: ipu-bridge adds the endpoint when intel-ipu6 probes, which can be after us */
  	ep = fwnode_graph_get_next_endpoint(fwnode, NULL);
@@ -56,7 +26,7 @@
  
  	ret = v4l2_fwnode_endpoint_alloc_parse(ep, &bus_cfg);
  	fwnode_handle_put(ep);
-@@ -2374,7 +2374,10 @@
+@@ -2366,7 +2371,10 @@
  	pm_runtime_disable(ov8856->dev);
  	mutex_destroy(&ov8856->mutex);
  
@@ -68,7 +38,7 @@
  }
  
  static int ov8856_probe(struct i2c_client *client)
-@@ -2430,21 +2433,26 @@
+@@ -2422,21 +2430,26 @@
  		goto probe_error_v4l2_ctrl_handler_free;
  	}
  
@@ -100,7 +70,7 @@
  probe_error_media_entity_cleanup:
  	media_entity_cleanup(&ov8856->sd.entity);
  
-@@ -2458,7 +2466,13 @@
+@@ -2450,7 +2463,13 @@
  	return ret;
  }
  

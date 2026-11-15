@@ -44,15 +44,15 @@ Without it, the webcam ends up at `/dev/video64` after the IPU6's 64 nodes.
 With stock packages the rear camera does not work ("failed to find sensor: -5"); no working setup for this model was found online.
 The firmware and hardware are fine; the bugs are in software:
 
-1. **The kernel driver never powers the sensor.**
-   `ov8856` skips its power, clock and reset handling on ACPI machines (it was written for Chromebooks, whose firmware powers the sensor).
+1. **The kernel driver never powers the sensor** (fixed upstream: `linux-cachyos` 7.3.4 and later power it on ACPI machines too).
+   `ov8856` skipped its power, clock and reset handling on ACPI machines (it was written for Chromebooks, whose firmware powers the sensor).
    On the X12, the `int3472` driver offers exactly those lines:
    - avdd = GPP_B20 (`REAR_CAM_PWR_EN`, which switches the sensor's 1.8 V supply)
    - reset = GPP_B22 (`SEN_RST_REAR_CAM`)
    - privacy LED = GPP_B19 (`REAR_CAM_ON`)
    - the 19.2 MHz clock (IMGCLKOUT_0, through the ACPI `CLKC` method)
 
-   `ov8856` never requests any of them, so the sensor stays unpowered and the I2C bus times out.
+   Before 7.3.4, `ov8856` never requested any of them, so the sensor stayed unpowered and the I2C bus timed out.
    The pin names come from the board schematic (Wistron 19835-1).
 2. **The driver reports the wrong Bayer order.**
    Asking for the current format resets it to the default, so libcamera's pipeline check fails ("Failed to queue buffer: Broken pipe").
@@ -70,34 +70,15 @@ It taints the kernel ("O", "E"), which is harmless.
 
 ### Rear camera, part 1: patched ov8856 driver
 
-The patch fixes bugs 1 to 4.
+The patch fixes bugs 2 to 4 (bug 1 is fixed in the kernel itself since 7.3.4; earlier versions of this patch fixed it too).
+It makes the probe wait for `intel-ipu6`, which adds the sensor's graph endpoint, instead of failing when it comes first.
 It also lets the sensor power off over suspend and hibernation; see "Rear camera after suspend and hibernation" below.
 It is part of `kernel-fixes-x12` (section 13), `kernel-fixes/ov8856-x12.patch`:
 
 ```diff
 --- a/ov8856.c
 +++ b/ov8856.c
-@@ -2082,9 +2082,6 @@
- 	struct ov8856 *ov8856 = to_ov8856(sd);
- 	int ret;
- 
--	if (is_acpi_node(dev_fwnode(dev)))
--		return 0;
--
- 	ret = clk_prepare_enable(ov8856->xvclk);
- 	if (ret < 0) {
- 		dev_err(dev, "failed to enable xvclk\n");
-@@ -2120,9 +2117,6 @@
- 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
- 	struct ov8856 *ov8856 = to_ov8856(sd);
- 
--	if (is_acpi_node(dev_fwnode(dev)))
--		return 0;
--
- 	gpiod_set_value_cansleep(ov8856->reset_gpio, 1);
- 	regulator_bulk_disable(ARRAY_SIZE(ov8856_supply_names),
- 			       ov8856->supplies);
-@@ -2187,8 +2181,11 @@
+@@ -2181,8 +2181,11 @@
  	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY)
  		fmt->format = *v4l2_subdev_state_get_format(sd_state,
  							    fmt->pad);
@@ -110,17 +91,20 @@ It is part of `kernel-fixes-x12` (section 13), `kernel-fixes/ov8856-x12.patch`:
  
  	mutex_unlock(&ov8856->mutex);
  
-@@ -2293,7 +2290,8 @@
- 		dev_warn(dev, "external clock rate %u is unsupported",
- 			 xvclk_rate);
+@@ -2300,9 +2303,11 @@
+ 	if (ret)
+ 		return ret;
  
--	if (!is_acpi_node(fwnode)) {
-+	{
-+		/* X12 patch: use the INT3472-provided reset GPIO and regulators on ACPI too */
- 		ov8856->reset_gpio = devm_gpiod_get_optional(dev, "reset",
- 							     GPIOD_OUT_LOW);
- 		if (IS_ERR(ov8856->reset_gpio))
-@@ -2374,7 +2372,10 @@
++	/* X12 patch: ipu-bridge adds the endpoint when intel-ipu6 probes, which can be after us */
+ 	ep = fwnode_graph_get_next_endpoint(fwnode, NULL);
+ 	if (!ep)
+-		return -ENXIO;
++		return dev_err_probe(dev, -EPROBE_DEFER,
++				     "waiting for fwnode graph endpoint\n");
+ 
+ 	ret = v4l2_fwnode_endpoint_alloc_parse(ep, &bus_cfg);
+ 	fwnode_handle_put(ep);
+@@ -2366,7 +2371,10 @@
  	pm_runtime_disable(ov8856->dev);
  	mutex_destroy(&ov8856->mutex);
  
@@ -132,7 +116,7 @@ It is part of `kernel-fixes-x12` (section 13), `kernel-fixes/ov8856-x12.patch`:
  }
  
  static int ov8856_probe(struct i2c_client *client)
-@@ -2430,21 +2431,26 @@
+@@ -2422,21 +2430,26 @@
  		goto probe_error_v4l2_ctrl_handler_free;
  	}
  
@@ -164,7 +148,7 @@ It is part of `kernel-fixes-x12` (section 13), `kernel-fixes/ov8856-x12.patch`:
  probe_error_media_entity_cleanup:
  	media_entity_cleanup(&ov8856->sd.entity);
  
-@@ -2458,7 +2464,13 @@
+@@ -2450,7 +2463,13 @@
  	return ret;
  }
  
