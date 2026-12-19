@@ -720,10 +720,10 @@ index f0f5657..8439b2a 100644
  }
 diff --git a/crates/visaged/src/orientation.rs b/crates/visaged/src/orientation.rs
 new file mode 100644
-index 0000000..c12f6c5
+index 0000000..fd186bf
 --- /dev/null
 +++ b/crates/visaged/src/orientation.rs
-@@ -0,0 +1,497 @@
+@@ -0,0 +1,502 @@
 +//! Turn camera frames upright when the device is not.
 +//!
 +//! A face camera in the display bezel rotates with the device. On a tablet or
@@ -1015,6 +1015,8 @@ index 0000000..c12f6c5
 +    let mut owner_changes = proxy.inner().receive_owner_changed().await?;
 +    if !proxy.has_accelerometer().await? {
 +        tracing::info!("no accelerometer, VISAGE_ROTATE=auto will not rotate");
++        // Known now: a verify must not wait for a reading that cannot come.
++        current.set(Rotation::None);
 +        // A sensor may appear when the proxy restarts.
 +        owner_changes.next().await;
 +        return Ok(());
@@ -1032,8 +1034,11 @@ index 0000000..c12f6c5
 +            "device orientation"
 +        );
 +    };
-+    if let Ok(orientation) = proxy.accelerometer_orientation().await {
-+        apply(&orientation);
++    match proxy.accelerometer_orientation().await {
++        Ok(orientation) => apply(&orientation),
++        // Not upright for sure, but known: verifies go on unrotated rather
++        // than each waiting for the next orientation change.
++        Err(_) => current.set(Rotation::None),
 +    }
 +    loop {
 +        tokio::select! {

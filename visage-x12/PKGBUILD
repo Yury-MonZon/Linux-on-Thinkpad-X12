@@ -13,7 +13,7 @@
 pkgname=visage-x12
 _commit=e3fcb77381ca3b9d3d4416b05b655f1cb77c319a
 pkgver=0.5.1
-pkgrel=1
+pkgrel=2
 pkgdesc='Visage face authentication with GPU inference (OpenVINO) and face-wait, X12 build'
 arch=('x86_64')
 url='https://github.com/sovren-software/visage'
