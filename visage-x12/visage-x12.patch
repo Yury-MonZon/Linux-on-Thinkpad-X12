@@ -1,38 +1,32 @@
 diff --git a/CHANGELOG.md b/CHANGELOG.md
-index 9b67ed5..0dbc763 100644
+index 5ef81f9..aeab0f4 100644
 --- a/CHANGELOG.md
 +++ b/CHANGELOG.md
-@@ -89,6 +89,63 @@
+@@ -2,6 +2,20 @@
  
- ### Added
+ ## Unreleased
  
++### Added
++
 +- **`VISAGE_ROTATE`: faces on a device held upside down or sideways.** A camera in the
 +  display bezel turns with the device, and SCRFD and ArcFace are not trained for turned
 +  faces: held upside down, a ThinkPad X12 Detachable found a face in 2 of 102 frames and
 +  matched it at 0.07. With `auto` the daemon claims the accelerometer through
 +  iio-sensor-proxy once, follows its orientation, and turns every usable frame upright
 +  before examining it (a claim per verify would add up to two seconds while the sensor
-+  starts), so detection, the embedding, the liveness landmarks and a kept rejected
-+  frame all see the face the right way up. It reads the physical orientation, so a
++  starts), so detection, the embedding and the liveness landmarks all see the face the
++  right way up. It reads the physical orientation, so a
 +  screen rotation lock does not matter, and any failure means no rotation. A fixed `90`,
 +  `180` or `270` is for a camera mounted turned. Off by default; `services.visage.rotate`
 +  on NixOS; `rotation_deg` in the timing line.
 +
-+- **`VISAGE_FACE_WAIT_MS`: keep looking for a face on the same stream.** A verify often
-+  starts before the user is in front of the camera. `pam_visage` retries it until its
-+  `timeout=N` budget runs out (#127), but every retry starts the camera stream again.
-+  With a window set, a verify that has seen no face keeps reading the stream, one group
-+  of `frames_per_verify` frames after another, until a face appears or the window ends.
-+  A face that is seen ends the verify as before, matched or not, so a request never
-+  becomes several attempts against the gallery; its group is counted from the face's
-+  frame, so the liveness check gets `frames_per_verify` frames even when the face first
-+  appears late in a group. "No usable frames" is still reported only when every frame of
-+  the verify was dark. `bursts` in the timing line
-+  counts the groups. Default `0` (one group, as before); `services.visage.faceWaitMs` on
-+  NixOS. On a ThinkPad X12 Detachable Gen 1 (GPU inference), waiting for a face went
-+  from a new verify every ~618 ms (3 frames each, ~4.9 frames/s examined) to one verify
-+  examining ~26.5 frames/s, so a face should be noticed within about one frame instead
-+  of up to ~0.55 s later.
+ ## v0.5.1 — 2026-11-13
+ 
+ Adds `visage stats`, which reports how often face unlock works on this machine and why
+@@ -168,6 +182,35 @@ The MSRV rises to 1.89.
+   from a new verify every ~618 ms (3 frames each, ~4.9 frames/s examined) to one verify
+   examining ~26.5 frames/s, so a face should be noticed within about one frame instead
+   of up to ~0.55 s later.
 +- **`VISAGE_REJECTED_DIR`: keep the faces that failed to authenticate.** Off by
 +  default. When set, every verify that saw a face and matched no enrolled model stores
 +  the frame that was judged as a grayscale PNG named
@@ -62,15 +56,14 @@ index 9b67ed5..0dbc763 100644
 +  user is in front of the camera: the lid is still opening, or the sensor is still
 +  dark after resume. Until now that verify took one 3-frame burst, found no face and
 +  failed, and the user got the password prompt while looking straight at the camera.
-+
+ 
  - **A verify that sees only dark frames now logs why it might have.** One warning lists
    each rejected frame's sequence number and its mean and 99th-percentile brightness. On one
-   ASUS UM3406HA (`3277:0055`), stretches of all-dark verifies have lasted from seconds to
 diff --git a/Cargo.lock b/Cargo.lock
-index 1c66445..7a7a5ee 100644
+index 60772fa..7ac79a4 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -3701,6 +3701,8 @@ dependencies = [
+@@ -3702,6 +3702,8 @@ dependencies = [
   "aes-gcm",
   "anyhow",
   "chrono",
@@ -186,11 +179,11 @@ index 0000000..d840dd4
 +    }
 +}
 diff --git a/crates/visaged/Cargo.toml b/crates/visaged/Cargo.toml
-index d9dd761..7c8aed6 100644
+index 091ee6b..5d23bb5 100644
 --- a/crates/visaged/Cargo.toml
 +++ b/crates/visaged/Cargo.toml
-@@ -19,6 +19,8 @@ visage-hw = { path = "../visage-hw" }
- visage-models = { path = "../visage-models" }
+@@ -20,6 +20,8 @@ visage-models = { path = "../visage-models" }
+ visage-ipc = { path = "../visage-ipc" }
  tokio = { workspace = true }
  zbus = { workspace = true }
 +# Already in the tree through zbus; for reading its signal streams.
@@ -198,38 +191,27 @@ index d9dd761..7c8aed6 100644
  tracing = { workspace = true }
  tracing-subscriber = { workspace = true }
  serde = { workspace = true }
-@@ -31,6 +33,7 @@ chrono = { workspace = true }
+@@ -32,6 +34,12 @@ chrono = { workspace = true }
  aes-gcm = { workspace = true }
  rand = { workspace = true }
  nix = { workspace = true, features = ["user"] }
 +image = { workspace = true }
++
++[dev-dependencies]
++# A peer-to-peer D-Bus connection stands in for a bus without iio-sensor-proxy
++# in the orientation watcher test, so it needs no system bus.
++zbus = { workspace = true, features = ["p2p"] }
  
  [package.metadata.deb]
  name = "visage"
 diff --git a/crates/visaged/src/config.rs b/crates/visaged/src/config.rs
-index 142432d..ebbf632 100644
+index 865fd0a..ebbf632 100644
 --- a/crates/visaged/src/config.rs
 +++ b/crates/visaged/src/config.rs
-@@ -12,6 +12,27 @@ pub struct Config {
-     pub similarity_threshold: f32,
-     /// Timeout in seconds for a verify operation.
-     pub verify_timeout_secs: u64,
-+    /// How long a verify keeps looking, on the same camera stream, while no
-+    /// face has been seen yet.
-+    ///
-+    /// A verify often starts before the user is in front of the camera: the
-+    /// lid is still opening, or the sensor is still dark after resume.
-+    /// `pam_visage` retries such a verify until its `timeout=N` budget runs
-+    /// out, but every retry starts the camera stream again. With a window set,
-+    /// the daemon keeps reading the stream instead, one group of
-+    /// `frames_per_verify` frames after another, so a face is noticed within a
-+    /// frame or two of appearing. A face that is seen ends the verify as
-+    /// before, matched or not.
-+    ///
-+    /// Zero (the default) keeps one group of frames per verify. Keep it below
-+    /// the client's budget (`pam_visage.so timeout=N`, default 3 s); the
-+    /// window is also capped by `verify_timeout_secs`.
-+    pub face_wait: std::time::Duration,
+@@ -28,6 +28,11 @@ pub struct Config {
+     /// the client's budget (`pam_visage.so timeout=N`, default 3 s); the
+     /// window is also capped by `verify_timeout_secs`.
+     pub face_wait: std::time::Duration,
 +    /// Turn frames upright before examining them (`VISAGE_ROTATE`): off (the
 +    /// default), `auto` to follow the device orientation from
 +    /// iio-sensor-proxy, or a fixed 90, 180 or 270 degrees. See
@@ -238,7 +220,7 @@ index 142432d..ebbf632 100644
      /// Number of warmup frames to discard at startup (camera AGC/AE stabilization).
      pub warmup_frames: usize,
      /// Number of frames to capture per verify attempt.
-@@ -36,6 +57,13 @@ pub struct Config {
+@@ -52,6 +57,13 @@ pub struct Config {
      /// `gpu`), `VISAGE_CPU_THREADS`, and `VISAGE_INFERENCE_CACHE_DIR` for
      /// compiled GPU kernels.
      pub inference: visage_core::InferenceOptions,
@@ -252,18 +234,17 @@ index 142432d..ebbf632 100644
      /// Whether the daemon is running on the session bus (development mode).
      /// UID validation is skipped on the session bus — all callers share the same user.
      pub session_bus: bool,
-@@ -66,6 +94,10 @@ impl Config {
-             db_path,
+@@ -83,6 +95,9 @@ impl Config {
              similarity_threshold: env_f32("VISAGE_SIMILARITY_THRESHOLD", 0.40),
              verify_timeout_secs: env_u64("VISAGE_VERIFY_TIMEOUT_SECS", 10),
-+            face_wait: std::time::Duration::from_millis(env_u64("VISAGE_FACE_WAIT_MS", 0)),
+             face_wait: std::time::Duration::from_millis(env_u64("VISAGE_FACE_WAIT_MS", 0)),
 +            rotate: crate::orientation::parse_rotate_mode(
 +                std::env::var("VISAGE_ROTATE").ok().as_deref(),
 +            ),
              warmup_frames: env_usize("VISAGE_WARMUP_FRAMES", 4),
              frames_per_verify: env_usize("VISAGE_FRAMES_PER_VERIFY", 3),
              frames_per_enroll: env_usize("VISAGE_FRAMES_PER_ENROLL", 5),
-@@ -90,6 +122,32 @@ impl Config {
+@@ -107,6 +122,32 @@ impl Config {
                  ),
              },
              model_dir,
@@ -296,7 +277,7 @@ index 142432d..ebbf632 100644
              session_bus: parse_session_bus(std::env::var("VISAGE_SESSION_BUS").ok().as_deref()),
          }
      }
-@@ -154,6 +212,16 @@ fn default_inference_cache_dir(model_dir: &std::path::Path) -> PathBuf {
+@@ -171,6 +212,16 @@ fn default_inference_cache_dir(model_dir: &std::path::Path) -> PathBuf {
      model_dir.parent().unwrap_or(model_dir).join("gpu-cache")
  }
  
@@ -313,7 +294,7 @@ index 142432d..ebbf632 100644
  /// Parse the `VISAGE_SESSION_BUS` value into the session-bus flag.
  ///
  /// Security-sensitive: session-bus mode *skips* D-Bus caller-UID validation
-@@ -172,7 +240,7 @@ fn parse_session_bus(value: Option<&str>) -> bool {
+@@ -189,7 +240,7 @@ fn parse_session_bus(value: Option<&str>) -> bool {
  
  #[cfg(test)]
  mod tests {
@@ -322,7 +303,7 @@ index 142432d..ebbf632 100644
      use std::path::Path;
      use visage_core::Device;
  
-@@ -196,6 +264,15 @@ mod tests {
+@@ -213,6 +264,15 @@ mod tests {
          );
      }
  
@@ -339,10 +320,10 @@ index 142432d..ebbf632 100644
      fn session_bus_defaults_off_and_respects_zero() {
          // Secure default: absent, empty, or "0" → system bus (UID validation ON).
 diff --git a/crates/visaged/src/dbus_interface.rs b/crates/visaged/src/dbus_interface.rs
-index 4e74f3d..4e758bb 100644
+index b151496..1865653 100644
 --- a/crates/visaged/src/dbus_interface.rs
 +++ b/crates/visaged/src/dbus_interface.rs
-@@ -15,6 +15,8 @@ pub struct AppState {
+@@ -16,6 +16,8 @@ pub struct AppState {
      pub engine: EngineHandle,
      pub store: FaceModelStore,
      pub rate_limiter: RateLimiter,
@@ -351,56 +332,74 @@ index 4e74f3d..4e758bb 100644
  }
  
  /// D-Bus interface for the Visage biometric daemon.
-@@ -285,6 +287,8 @@ impl VisageService {
-             threshold,
+@@ -273,6 +275,7 @@ impl VisageService {
+             "similarity_threshold": state.config.similarity_threshold,
+             "verify_timeout_secs": state.config.verify_timeout_secs,
+             "face_wait_ms": state.config.face_wait.as_millis() as u64,
++            "rotate": format!("{:?}", state.config.rotate).to_lowercase(),
+             "warmup_frames": state.config.warmup_frames,
+             "frames_per_verify": state.config.frames_per_verify,
+             "frames_per_enroll": state.config.frames_per_enroll,
+@@ -281,6 +284,7 @@ impl VisageService {
+             "liveness_min_displacement": state.config.liveness_min_displacement,
+             "inference_device": format!("{:?}", state.config.inference.device).to_lowercase(),
+             "cpu_threads": state.config.inference.cpu_threads,
++            "rejected_dir": state.config.rejected_faces.as_ref().map(|r| r.dir.display().to_string()),
+             "session_bus": state.config.session_bus,
+         })
+         .to_string())
+@@ -407,6 +411,7 @@ impl VisageService {
              frames_count,
              timeout_secs,
-+            face_wait,
+             face_wait,
 +            rotate,
              liveness_enabled,
              liveness_min_displacement,
          ) = {
-@@ -299,6 +303,8 @@ impl VisageService {
-                 state.config.similarity_threshold,
+@@ -422,6 +427,7 @@ impl VisageService {
                  state.config.frames_per_verify,
                  state.config.verify_timeout_secs,
-+                state.config.face_wait,
+                 state.config.face_wait,
 +                state.config.rotate,
                  state.config.liveness_enabled,
                  state.config.liveness_min_displacement,
              )
-@@ -311,6 +317,13 @@ impl VisageService {
-             )));
+@@ -435,6 +441,18 @@ impl VisageService {
+             ));
          }
  
 +        // --- Frame rotation for the device orientation (never fails) ---
 +        let rotation = match rotate {
 +            crate::orientation::RotateMode::Off => crate::orientation::Rotation::None,
 +            crate::orientation::RotateMode::Fixed(r) => r,
-+            crate::orientation::RotateMode::Auto => self.state.lock().await.device_rotation.get(),
++            crate::orientation::RotateMode::Auto => {
++                let device_rotation = self.state.lock().await.device_rotation.clone();
++                device_rotation
++                    .settled(crate::orientation::SETTLE_WAIT)
++                    .await
++            }
 +        };
 +
          // --- Run engine with timeout (no lock held) ---
          // Runtime errors (camera failure, timeout) are returned as Err and do NOT count
          // as rate-limit failures. Liveness failures are treated as deliberate auth failures
-@@ -322,6 +335,8 @@ impl VisageService {
-                 threshold,
+@@ -447,6 +465,7 @@ impl VisageService {
                  frames_count,
                  timeout,
-+                face_wait,
+                 face_wait,
 +                rotation,
                  liveness_enabled,
                  liveness_min_displacement,
              )
-@@ -345,6 +360,7 @@ impl VisageService {
-                         model_id: None,
-                         model_label: None,
+@@ -479,6 +498,7 @@ impl VisageService {
+                             model_id: None,
+                             model_label: None,
+                         },
++                        rejected_frame: None,
+                         best_quality: 0.0,
                      },
-+                    rejected_frame: None,
-                     best_quality: 0.0,
-                 }
-             }
-@@ -355,13 +371,44 @@ impl VisageService {
+                 )
+@@ -493,13 +513,44 @@ impl VisageService {
          };
  
          // --- Record rate-limit outcome ---
@@ -446,25 +445,8 @@ index 4e74f3d..4e758bb 100644
          }
  
          tracing::info!(
-@@ -388,6 +435,8 @@ impl VisageService {
-             "models_enrolled": model_count,
-             "similarity_threshold": state.config.similarity_threshold,
-             "verify_timeout_secs": state.config.verify_timeout_secs,
-+            "face_wait_ms": state.config.face_wait.as_millis() as u64,
-+            "rotate": format!("{:?}", state.config.rotate).to_lowercase(),
-             "warmup_frames": state.config.warmup_frames,
-             "frames_per_verify": state.config.frames_per_verify,
-             "frames_per_enroll": state.config.frames_per_enroll,
-@@ -396,6 +445,7 @@ impl VisageService {
-             "liveness_min_displacement": state.config.liveness_min_displacement,
-             "inference_device": format!("{:?}", state.config.inference.device).to_lowercase(),
-             "cpu_threads": state.config.inference.cpu_threads,
-+            "rejected_dir": state.config.rejected_faces.as_ref().map(|r| r.dir.display().to_string()),
-             "session_bus": state.config.session_bus,
-         })
-         .to_string())
 diff --git a/crates/visaged/src/engine.rs b/crates/visaged/src/engine.rs
-index 7d9d999..663d487 100644
+index 4a277b8..8a3bffa 100644
 --- a/crates/visaged/src/engine.rs
 +++ b/crates/visaged/src/engine.rs
 @@ -48,6 +48,9 @@ pub struct EnrollResult {
@@ -477,13 +459,10 @@ index 7d9d999..663d487 100644
      /// Reserved for v3: surface capture quality metadata to callers without a schema change.
      #[allow(dead_code)]
      pub best_quality: f32,
-@@ -70,10 +73,18 @@ enum EngineRequest {
-         threshold: f32,
-         frames_count: usize,
-         timeout: std::time::Duration,
-+        /// How long to keep looking while no face has been seen. Zero means
-+        /// one group of frames. See `Config::face_wait`.
-+        face_wait: std::time::Duration,
+@@ -73,10 +76,15 @@ enum EngineRequest {
+         /// How long to keep looking while no face has been seen. Zero means
+         /// one group of frames. See `Config::face_wait`.
+         face_wait: std::time::Duration,
 +        /// How far to turn each frame before examining it.
 +        rotation: crate::orientation::Rotation,
          liveness_enabled: bool,
@@ -496,32 +475,23 @@ index 7d9d999..663d487 100644
  }
  
  /// Longest edge of an emitted preview frame, in pixels.
-@@ -159,12 +170,15 @@ impl EngineHandle {
-     }
- 
-     /// Request verification: capture frames, detect, extract, compare against gallery.
-+    #[allow(clippy::too_many_arguments)]
-     pub async fn verify(
-         &self,
-         gallery: Vec<FaceModel>,
-         threshold: f32,
+@@ -170,6 +178,7 @@ impl EngineHandle {
          frames_count: usize,
          timeout: std::time::Duration,
-+        face_wait: std::time::Duration,
+         face_wait: std::time::Duration,
 +        rotation: crate::orientation::Rotation,
          liveness_enabled: bool,
          liveness_min_displacement: f32,
      ) -> Result<VerifyResult, EngineError> {
-@@ -175,6 +189,8 @@ impl EngineHandle {
-                 threshold,
+@@ -181,6 +190,7 @@ impl EngineHandle {
                  frames_count,
                  timeout,
-+                face_wait,
+                 face_wait,
 +                rotation,
                  liveness_enabled,
                  liveness_min_displacement,
                  reply: reply_tx,
-@@ -183,6 +199,26 @@ impl EngineHandle {
+@@ -189,6 +199,26 @@ impl EngineHandle {
              .map_err(|_| EngineError::ChannelClosed)?;
          reply_rx.await.map_err(|_| EngineError::ChannelClosed)?
      }
@@ -548,7 +518,7 @@ index 7d9d999..663d487 100644
  }
  
  /// Spawn the engine on a dedicated OS thread.
-@@ -271,6 +307,7 @@ pub fn spawn_engine(
+@@ -277,6 +307,7 @@ pub fn spawn_engine(
              let mut consecutive_failures: u32 = 0;
  
              tracing::info!("engine thread started");
@@ -556,25 +526,23 @@ index 7d9d999..663d487 100644
              while let Some(req) = rx.blocking_recv() {
                  let broken = match req {
                      EngineRequest::Enroll {
-@@ -297,6 +334,8 @@ pub fn spawn_engine(
-                         threshold,
+@@ -304,6 +335,7 @@ pub fn spawn_engine(
                          frames_count,
                          timeout,
-+                        face_wait,
+                         face_wait,
 +                        rotation,
                          liveness_enabled,
                          liveness_min_displacement,
                          reply,
-@@ -311,6 +350,8 @@ pub fn spawn_engine(
-                             threshold,
+@@ -319,6 +351,7 @@ pub fn spawn_engine(
                              frames_count,
                              deadline,
-+                            face_wait,
+                             face_wait,
 +                            rotation,
                              liveness_enabled,
                              liveness_min_displacement,
                          );
-@@ -318,6 +359,10 @@ pub fn spawn_engine(
+@@ -326,6 +359,10 @@ pub fn spawn_engine(
                          let _ = reply.send(result);
                          broken
                      }
@@ -585,7 +553,7 @@ index 7d9d999..663d487 100644
                  };
  
                  // --- Self-heal: re-open the camera after repeated broken captures ---
-@@ -348,7 +393,17 @@ pub fn spawn_engine(
+@@ -356,7 +393,17 @@ pub fn spawn_engine(
                      consecutive_failures = 0;
                  }
              }
@@ -603,128 +571,32 @@ index 7d9d999..663d487 100644
          })
          .expect("failed to spawn engine thread");
  
-@@ -548,6 +603,11 @@ struct VerifyTiming {
-     extract_n: usize,
-     frames: usize,
-     dark_skipped: usize,
-+    /// Groups of frames looked at. More than one only when the face-wait
-+    /// window kept the verify looking.
-+    bursts: usize,
+@@ -559,6 +606,8 @@ struct VerifyTiming {
+     /// Groups of frames looked at. More than one only when the face-wait
+     /// window kept the verify looking.
+     bursts: usize,
 +    /// Degrees each frame was turned before it was examined.
 +    rotation_deg: u32,
  }
  
  impl VerifyTiming {
-@@ -561,6 +621,8 @@ impl VerifyTiming {
-             extract_n: 0,
+@@ -573,6 +622,7 @@ impl VerifyTiming {
              frames: 0,
              dark_skipped: 0,
-+            bursts: 0,
+             bursts: 0,
 +            rotation_deg: 0,
          }
      }
  }
-@@ -579,6 +641,8 @@ impl Drop for VerifyTiming {
-             other_ms = other.as_millis() as u64,
+@@ -592,6 +642,7 @@ impl Drop for VerifyTiming {
              frames = self.frames,
              dark_skipped = self.dark_skipped,
-+            bursts = self.bursts,
+             bursts = self.bursts,
 +            rotation_deg = self.rotation_deg,
              "verify timing"
          );
      }
-@@ -697,7 +761,9 @@ enum Step {
- ///   not.
- /// - One that saw no face fails with [`Step::NoFace`], or with
- ///   [`Step::NoUsableFrames`] when every frame was dark (which the engine
--///   treats as a broken camera).
-+///   treats as a broken camera). Inside the face-wait window the verify
-+///   instead [`FrameBudget::restart`]s and keeps reading the same stream; a
-+///   face that was seen, matched or not, always ends it.
- /// - A match with liveness off decides at once: nothing else can change the
- ///   outcome (see [`frame_work`]). With liveness on the verify reads all its
- ///   frames, because the landmark check needs every one.
-@@ -708,11 +774,19 @@ struct FrameBudget {
-     attempts: usize,
-     face_seen: bool,
-     matched: bool,
-+    /// Whether any frame of the whole verify, not just since the last
-+    /// restart, was usable.
-+    any_usable: bool,
-+    /// With a face-wait window, the first face of the verify starts a fresh
-+    /// group at its frame, so the liveness check gets `frames_per_verify`
-+    /// frames counted from the face. Without a window, the one group is
-+    /// counted from the start of the verify, as a capture burst was.
-+    regroup_at_first_face: bool,
- }
- 
- impl FrameBudget {
-     /// `frames_per_verify` must be at least 1; `run_verify` handles 0.
--    fn new(frames_per_verify: usize, liveness_enabled: bool) -> Self {
-+    fn new(frames_per_verify: usize, liveness_enabled: bool, regroup_at_first_face: bool) -> Self {
-         Self {
-             frames_per_verify,
-             liveness_enabled,
-@@ -720,21 +794,45 @@ impl FrameBudget {
-             attempts: 0,
-             face_seen: false,
-             matched: false,
-+            any_usable: false,
-+            regroup_at_first_face,
-         }
-     }
- 
-+    /// Start another group of frames after one that saw no face, for the
-+    /// face-wait window. Only valid after [`Step::NoFace`] or
-+    /// [`Step::NoUsableFrames`]: a face that was seen decides the verify and
-+    /// never earns another group, or one request would become several
-+    /// attempts against the gallery that the rate limiter cannot see.
-+    fn restart(&mut self) {
-+        debug_assert!(!self.face_seen);
-+        self.usable = 0;
-+        self.attempts = 0;
-+    }
-+
-     /// How much of the next usable frame the verify still needs.
-     fn work(&self) -> FrameWork {
-         frame_work(self.matched, self.liveness_enabled)
-     }
- 
-     fn record(&mut self, seen: FrameSeen) -> Step {
-+        if self.regroup_at_first_face && !self.face_seen && matches!(seen, FrameSeen::Face { .. }) {
-+            // A face that first appears late in a group would otherwise leave
-+            // the liveness check with too few landmark frames, and it fails
-+            // closed: start the group at this frame instead.
-+            self.usable = 0;
-+            self.attempts = 0;
-+        }
-         self.attempts += 1;
-         match seen {
-             FrameSeen::Dark => {}
--            FrameSeen::NoFace => self.usable += 1,
-+            FrameSeen::NoFace => {
-+                self.usable += 1;
-+                self.any_usable = true;
-+            }
-             FrameSeen::Face { matched } => {
-                 self.usable += 1;
-+                self.any_usable = true;
-                 self.face_seen = true;
-                 self.matched |= matched;
-             }
-@@ -749,7 +847,10 @@ impl FrameBudget {
-             Step::Continue
-         } else if self.face_seen {
-             Step::Decide
--        } else if self.usable == 0 {
-+        } else if !self.any_usable {
-+            // Only a verify in which every frame was dark looks like a broken
-+            // camera; one that saw usable frames and then went dark (lens
-+            // covered) found no face.
-             Step::NoUsableFrames
-         } else {
-             Step::NoFace
-@@ -762,6 +863,8 @@ impl FrameBudget {
+@@ -812,6 +863,8 @@ impl FrameBudget {
  struct Evidence {
      best: Option<MatchResult>,
      best_quality: f32,
@@ -733,7 +605,7 @@ index 7d9d999..663d487 100644
      landmark_sequence: Vec<[(f32, f32); 5]>,
  }
  
-@@ -810,6 +913,7 @@ fn examine_frame(
+@@ -860,6 +913,7 @@ fn examine_frame(
          if is_better {
              evidence.best_quality = face.confidence;
              evidence.best = Some(result);
@@ -741,11 +613,10 @@ index 7d9d999..663d487 100644
          }
      }
  
-@@ -834,10 +938,13 @@ fn run_verify(
-     threshold: f32,
+@@ -885,10 +939,12 @@ fn run_verify(
      frames_count: usize,
      deadline: std::time::Instant,
-+    face_wait: std::time::Duration,
+     face_wait: std::time::Duration,
 +    rotation: crate::orientation::Rotation,
      liveness_enabled: bool,
      liveness_min_displacement: f32,
@@ -755,27 +626,13 @@ index 7d9d999..663d487 100644
  
      if std::time::Instant::now() > deadline {
          return Err(EngineError::VerifyTimeout);
-@@ -847,10 +954,12 @@ fn run_verify(
-         return Err(EngineError::NoUsableFrames);
-     }
- 
--    let mut budget = FrameBudget::new(frames_count, liveness_enabled);
-+    let face_deadline = std::cmp::min(timing.start + face_wait, deadline);
-+    let mut budget = FrameBudget::new(frames_count, liveness_enabled, !face_wait.is_zero());
-     let mut evidence = Evidence::default();
-     let mut outcome: Option<Result<(), EngineError>> = None;
-     let mut dark_frames: Vec<DarkFrame> = Vec::new();
-+    timing.bursts = 1;
- 
-     activate_emitter(emitter);
-     let t_stream = std::time::Instant::now();
-@@ -868,6 +977,16 @@ fn run_verify(
+@@ -921,6 +977,16 @@ fn run_verify(
              FrameSeen::Dark
          } else {
              timing.frames += 1;
 +            // Turned upright before anything reads it, so detection, the
-+            // embedding, the liveness landmarks and a kept rejected frame
-+            // all see the face the right way up.
++            // embedding and the liveness landmarks all see the face the
++            // right way up.
 +            let upright;
 +            let frame = if rotation == crate::orientation::Rotation::None {
 +                frame
@@ -786,25 +643,7 @@ index 7d9d999..663d487 100644
              match examine_frame(
                  frame,
                  budget.work(),
-@@ -886,7 +1005,16 @@ fn run_verify(
-             }
-         };
- 
--        outcome = match budget.record(seen) {
-+        let step = budget.record(seen);
-+        if matches!(step, Step::NoFace | Step::NoUsableFrames)
-+            && std::time::Instant::now() < face_deadline
-+        {
-+            // Nothing seen yet: keep looking on the same stream.
-+            budget.restart();
-+            timing.bursts += 1;
-+            return ControlFlow::Continue(());
-+        }
-+        outcome = match step {
-             Step::Continue => return ControlFlow::Continue(()),
-             Step::Decide => Some(Ok(())),
-             Step::NoFace => Some(Err(EngineError::NoFaceDetected)),
-@@ -956,8 +1084,14 @@ fn run_verify(
+@@ -1018,8 +1084,14 @@ fn run_verify(
          }
      }
  
@@ -819,128 +658,8 @@ index 7d9d999..663d487 100644
          best_quality: evidence.best_quality,
      })
  }
-@@ -1044,7 +1178,7 @@ mod tests {
-     /// cannot change the outcome.
-     #[test]
-     fn a_match_without_liveness_decides_at_once() {
--        let mut b = FrameBudget::new(3, false);
-+        let mut b = FrameBudget::new(3, false, false);
-         assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
-         assert_eq!(b.record(FrameSeen::Face { matched: true }), Step::Decide);
-     }
-@@ -1053,7 +1187,7 @@ mod tests {
-     /// keeps the verify reading, detection only, to the end of its frames.
-     #[test]
-     fn a_match_with_liveness_reads_all_its_frames() {
--        let mut b = FrameBudget::new(3, true);
-+        let mut b = FrameBudget::new(3, true, false);
-         assert_eq!(b.record(FrameSeen::Face { matched: true }), Step::Continue);
-         assert_eq!(b.work(), FrameWork::LandmarksOnly);
-         assert_eq!(b.record(FrameSeen::Face { matched: true }), Step::Continue);
-@@ -1064,7 +1198,7 @@ mod tests {
-     /// as it did after a burst: a later frame may still match.
-     #[test]
-     fn a_rejected_face_decides_when_the_frames_run_out() {
--        let mut b = FrameBudget::new(3, false);
-+        let mut b = FrameBudget::new(3, false, false);
-         assert_eq!(b.record(FrameSeen::Face { matched: false }), Step::Continue);
-         assert_eq!(b.work(), FrameWork::Full);
-         assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
-@@ -1073,10 +1207,75 @@ mod tests {
- 
-     #[test]
-     fn no_face_in_any_frame_fails_as_no_face() {
--        let mut b = FrameBudget::new(3, false);
-+        let mut b = FrameBudget::new(3, false, false);
-+        assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
-+        assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
-+        assert_eq!(b.record(FrameSeen::NoFace), Step::NoFace);
-+    }
-+
-+    /// The face-wait window restarts a group that saw no face; the next
-+    /// group gets the full budget again. A face in it starts a group of its
-+    /// own, which decides once its frames are used up, matched or not.
-+    #[test]
-+    fn a_restart_after_no_face_reads_a_fresh_group() {
-+        let mut b = FrameBudget::new(3, false, true);
-+        for _ in 0..2 {
-+            assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
-+        }
-+        assert_eq!(b.record(FrameSeen::NoFace), Step::NoFace);
-+        b.restart();
-         assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
-         assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
-+        assert_eq!(b.record(FrameSeen::Face { matched: false }), Step::Continue);
-+        assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
-+        assert_eq!(b.record(FrameSeen::NoFace), Step::Decide);
-+    }
-+
-+    /// With a window, a face that first appears on the last frame of a group
-+    /// must not decide on that one frame: with liveness on, the check needs
-+    /// `frames_per_verify` landmark frames and fails closed below two, which
-+    /// would turn a late but genuine face into a non-match.
-+    #[test]
-+    fn with_a_window_the_first_face_starts_a_full_group() {
-+        let mut b = FrameBudget::new(3, true, true);
-+        for _ in 0..2 {
-+            assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
-+        }
-         assert_eq!(b.record(FrameSeen::NoFace), Step::NoFace);
-+        b.restart();
-+        assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
-+        assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
-+        assert_eq!(b.record(FrameSeen::Face { matched: true }), Step::Continue);
-+        assert_eq!(b.work(), FrameWork::LandmarksOnly);
-+        assert_eq!(b.record(FrameSeen::Face { matched: true }), Step::Continue);
-+        assert_eq!(b.record(FrameSeen::Face { matched: true }), Step::Decide);
-+    }
-+
-+    /// Without a window nothing changes: the one group is counted from the
-+    /// start of the verify, exactly like a capture burst.
-+    #[test]
-+    fn without_a_window_a_late_face_decides_with_the_group() {
-+        let mut b = FrameBudget::new(3, true, false);
-+        assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
-+        assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
-+        assert_eq!(b.record(FrameSeen::Face { matched: true }), Step::Decide);
-+    }
-+
-+    /// A verify that saw usable frames and then went dark (lens covered, lid
-+    /// closing) found no face. It must not be reported as a broken camera,
-+    /// which three times in a row makes the engine re-open the device.
-+    #[test]
-+    fn no_usable_frames_means_the_whole_verify_was_dark() {
-+        let mut b = FrameBudget::new(3, false, true);
-+        for _ in 0..2 {
-+            assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
-+        }
-+        assert_eq!(b.record(FrameSeen::NoFace), Step::NoFace);
-+        b.restart();
-+        for _ in 0..8 {
-+            assert_eq!(b.record(FrameSeen::Dark), Step::Continue);
-+        }
-+        assert_eq!(b.record(FrameSeen::Dark), Step::NoFace);
-     }
- 
-     /// Dark frames count as attempts, bounded at three per wanted frame, the
-@@ -1085,13 +1284,13 @@ mod tests {
-     /// broken camera.
-     #[test]
-     fn dark_frames_are_bounded_like_a_capture_burst() {
--        let mut b = FrameBudget::new(3, false);
-+        let mut b = FrameBudget::new(3, false, false);
-         for _ in 0..8 {
-             assert_eq!(b.record(FrameSeen::Dark), Step::Continue);
-         }
-         assert_eq!(b.record(FrameSeen::Dark), Step::NoUsableFrames);
- 
--        let mut b = FrameBudget::new(3, false);
-+        let mut b = FrameBudget::new(3, false, false);
-         for _ in 0..7 {
-             assert_eq!(b.record(FrameSeen::Dark), Step::Continue);
-         }
 diff --git a/crates/visaged/src/main.rs b/crates/visaged/src/main.rs
-index ffb802c..e394bff 100644
+index f0f5657..8439b2a 100644
 --- a/crates/visaged/src/main.rs
 +++ b/crates/visaged/src/main.rs
 @@ -8,7 +8,9 @@ mod config;
@@ -953,7 +672,7 @@ index ffb802c..e394bff 100644
  mod store;
  
  use config::Config;
-@@ -66,11 +68,16 @@ async fn main() -> Result<()> {
+@@ -71,11 +73,16 @@ async fn main() -> Result<()> {
      // 4. Register D-Bus service on system bus (or session bus in development mode).
      //    Set VISAGE_SESSION_BUS=1 to use the session bus without elevated privileges.
      let session_bus = config.session_bus;
@@ -970,7 +689,7 @@ index ffb802c..e394bff 100644
      }));
  
      let service = VisageService { state };
-@@ -85,6 +92,12 @@ async fn main() -> Result<()> {
+@@ -90,6 +97,12 @@ async fn main() -> Result<()> {
      .build()
      .await?;
  
@@ -983,7 +702,7 @@ index ffb802c..e394bff 100644
      let bus_name = if session_bus { "session" } else { "system" };
      tracing::info!(
          bus = bus_name,
-@@ -108,5 +121,15 @@ async fn main() -> Result<()> {
+@@ -113,5 +126,15 @@ async fn main() -> Result<()> {
      }
      tracing::info!("visaged shutting down");
  
@@ -1001,10 +720,10 @@ index ffb802c..e394bff 100644
  }
 diff --git a/crates/visaged/src/orientation.rs b/crates/visaged/src/orientation.rs
 new file mode 100644
-index 0000000..96b0d4f
+index 0000000..c12f6c5
 --- /dev/null
 +++ b/crates/visaged/src/orientation.rs
-@@ -0,0 +1,335 @@
+@@ -0,0 +1,497 @@
 +//! Turn camera frames upright when the device is not.
 +//!
 +//! A face camera in the display bezel rotates with the device. On a tablet or
@@ -1026,10 +745,18 @@ index 0000000..96b0d4f
 +//! drops the claim by itself when the daemon's bus connection closes.
 +//! Anything unavailable (no sensor, no proxy) means no rotation: the sensor
 +//! can never make a verify fail.
++//!
++//! Until the first reading the orientation is unknown, not upright. A verify
++//! that arrives in that window (right after the daemon starts, which is also
++//! right after every resume, when the lock screen asks first) waits for the
++//! reading, up to `SETTLE_WAIT`. Without that wait it examined the frames
++//! unrotated and, on a tablet held upside down, rejected the user once.
 +
 +use std::sync::atomic::{AtomicU8, Ordering};
 +use std::sync::Arc;
 +use std::time::Duration;
++
++use tokio::sync::Notify;
 +
 +use futures_lite::StreamExt;
 +
@@ -1182,18 +909,45 @@ index 0000000..96b0d4f
 +    fn accelerometer_orientation(&self) -> zbus::Result<String>;
 +}
 +
-+/// How long to wait before trying again after iio-sensor-proxy went away or
-+/// could not be reached.
++/// How long to wait before trying again after an error (no proxy, no answer).
 +const RETRY: Duration = Duration::from_secs(10);
++/// How long to wait before claiming again after iio-sensor-proxy restarted.
++/// Without this, rotation was off for the whole RETRY after a proxy restart.
++const RESTART_RETRY: Duration = Duration::from_secs(1);
++
++/// How long a verify waits for the first orientation reading. After a restart
++/// iio-sensor-proxy is already running and the reading follows within a few
++/// milliseconds (measured on a ThinkPad X12 after resume); a cold sensor hub
++/// can take longer. Past it the verify goes on unrotated.
++pub const SETTLE_WAIT: Duration = Duration::from_secs(2);
++
++/// Stored while no reading has been taken yet.
++const UNKNOWN: u8 = u8::MAX;
 +
 +/// The current rotation for the device orientation, shared between the
-+/// watcher and the verify handler. Starts as no rotation.
-+#[derive(Debug, Clone, Default)]
-+pub struct DeviceRotation(Arc<AtomicU8>);
++/// watcher and the verify handler. Starts unknown: see [`Self::settled`].
++#[derive(Debug, Clone)]
++pub struct DeviceRotation(Arc<Shared>);
++
++#[derive(Debug)]
++struct Shared {
++    value: AtomicU8,
++    known: Notify,
++}
++
++impl Default for DeviceRotation {
++    fn default() -> Self {
++        Self(Arc::new(Shared {
++            value: AtomicU8::new(UNKNOWN),
++            known: Notify::new(),
++        }))
++    }
++}
 +
 +impl DeviceRotation {
++    /// The latest rotation; no rotation while none is known yet.
 +    pub fn get(&self) -> Rotation {
-+        match self.0.load(Ordering::Relaxed) {
++        match self.0.value.load(Ordering::Relaxed) {
 +            1 => Rotation::Cw90,
 +            2 => Rotation::Half,
 +            3 => Rotation::Ccw90,
@@ -1201,9 +955,31 @@ index 0000000..96b0d4f
 +        }
 +    }
 +
++    fn is_known(&self) -> bool {
++        self.0.value.load(Ordering::Relaxed) != UNKNOWN
++    }
++
++    /// The rotation, waiting up to `wait` for the first reading if there has
++    /// been none yet. Never fails: still unknown after `wait` is no rotation.
++    pub async fn settled(&self, wait: Duration) -> Rotation {
++        if !self.is_known() {
++            let known = self.0.known.notified();
++            tokio::pin!(known);
++            // Registered before the second check, so a reading that lands
++            // between the check and the wait still wakes it.
++            known.as_mut().enable();
++            if !self.is_known() {
++                let _ = tokio::time::timeout(wait, known).await;
++            }
++        }
++        self.get()
++    }
++
 +    fn set(&self, rotation: Rotation) {
 +        self.0
++            .value
 +            .store((rotation.degrees() / 90) as u8, Ordering::Relaxed);
++        self.0.known.notify_waiters();
 +    }
 +}
 +
@@ -1211,13 +987,25 @@ index 0000000..96b0d4f
 +pub fn spawn_watcher(conn: zbus::Connection, current: DeviceRotation) {
 +    tokio::spawn(async move {
 +        loop {
-+            if let Err(e) = watch(&conn, &current).await {
-+                tracing::debug!(error = %e, "device orientation unavailable, not rotating");
-+            }
-+            current.set(Rotation::None);
-+            tokio::time::sleep(RETRY).await;
++            let delay = watch_once(&conn, &current).await;
++            tokio::time::sleep(delay).await;
 +        }
 +    });
++}
++
++/// One round of the watcher: follow the orientation until the proxy goes
++/// away, then fall back to no rotation. Returns how long to wait before the
++/// next round.
++async fn watch_once(conn: &zbus::Connection, current: &DeviceRotation) -> Duration {
++    let delay = match watch(conn, current).await {
++        Ok(()) => RESTART_RETRY,
++        Err(e) => {
++            tracing::debug!(error = %e, "device orientation unavailable, not rotating");
++            RETRY
++        }
++    };
++    current.set(Rotation::None);
++    delay
 +}
 +
 +/// Claim the accelerometer and keep `current` up to date until
@@ -1295,6 +1083,99 @@ index 0000000..96b0d4f
 +            rotate_gray(&IMG, 3, 2, Rotation::Ccw90),
 +            (vec![3, 6, 2, 5, 1, 4], 2, 3)
 +        );
++    }
++
++    /// Every rotation round-trips byte-exactly on an odd-sized frame, where an
++    /// off-by-one in the index arithmetic cannot hide behind symmetry.
++    #[test]
++    fn rotations_round_trip_byte_exactly_on_an_odd_sized_frame() {
++        let (w, h) = (5u32, 3u32);
++        let img: Vec<u8> = (0..w * h).map(|i| (i * 37 % 251) as u8).collect();
++        for (there, back) in [
++            (Rotation::Cw90, Rotation::Ccw90),
++            (Rotation::Half, Rotation::Half),
++            (Rotation::Ccw90, Rotation::Cw90),
++        ] {
++            let (turned, tw, th) = rotate_gray(&img, w, h, there);
++            assert_eq!(turned.len(), img.len());
++            if there == Rotation::Half {
++                assert_eq!((tw, th), (w, h));
++            } else {
++                assert_eq!((tw, th), (h, w));
++            }
++            assert_eq!(rotate_gray(&turned, tw, th, back), (img.clone(), w, h));
++        }
++        // Four quarter turns are the identity.
++        let mut frame = (img.clone(), w, h);
++        for _ in 0..4 {
++            frame = rotate_gray(&frame.0, frame.1, frame.2, Rotation::Cw90);
++        }
++        assert_eq!(frame, (img, w, h));
++    }
++
++    /// With nothing serving net.hadess.SensorProxy the watcher reports no
++    /// rotation, even if an earlier round had left one, and waits the long
++    /// retry. A peer-to-peer connection stands in for a bus without the proxy,
++    /// so this runs without a system bus.
++    #[tokio::test]
++    async fn a_missing_proxy_means_no_rotation() {
++        let (a, b) = tokio::net::UnixStream::pair().unwrap();
++        let guid = zbus::Guid::generate();
++        let (server, client) = tokio::try_join!(
++            zbus::connection::Builder::unix_stream(a)
++                .server(guid)
++                .unwrap()
++                .p2p()
++                .build(),
++            zbus::connection::Builder::unix_stream(b).p2p().build(),
++        )
++        .unwrap();
++        // The peer answers every call with an error, as a bus does for a
++        // service nobody owns, instead of leaving it unanswered.
++        let _ = server.object_server();
++        let current = DeviceRotation::default();
++        current.set(Rotation::Half);
++        let delay = tokio::time::timeout(Duration::from_secs(5), watch_once(&client, &current))
++            .await
++            .expect("the watcher must give up, not hang, without a proxy");
++        assert_eq!(current.get(), Rotation::None);
++        assert_eq!(delay, RETRY);
++    }
++
++    #[tokio::test]
++    async fn a_verify_before_the_first_reading_waits_for_it() {
++        let current = DeviceRotation::default();
++        assert!(!current.is_known());
++        let setter = current.clone();
++        tokio::spawn(async move {
++            tokio::time::sleep(Duration::from_millis(50)).await;
++            setter.set(Rotation::Half);
++        });
++        let started = std::time::Instant::now();
++        assert_eq!(
++            current.settled(Duration::from_secs(5)).await,
++            Rotation::Half
++        );
++        assert!(started.elapsed() < Duration::from_secs(1));
++    }
++
++    #[tokio::test]
++    async fn no_reading_in_time_means_no_rotation() {
++        let current = DeviceRotation::default();
++        let rotation = current.settled(Duration::from_millis(20)).await;
++        assert_eq!(rotation, Rotation::None);
++    }
++
++    #[tokio::test]
++    async fn a_known_rotation_does_not_wait() {
++        let current = DeviceRotation::default();
++        current.set(Rotation::Cw90);
++        let started = std::time::Instant::now();
++        assert_eq!(
++            current.settled(Duration::from_secs(5)).await,
++            Rotation::Cw90
++        );
++        assert!(started.elapsed() < Duration::from_millis(100));
 +    }
 +
 +    #[test]
@@ -1651,19 +1532,18 @@ index 0000000..ac824c5
 +    }
 +}
 diff --git a/docs/operations-guide.md b/docs/operations-guide.md
-index 6e598d7..acdbe5f 100644
+index cb78e71..4ab281b 100644
 --- a/docs/operations-guide.md
 +++ b/docs/operations-guide.md
-@@ -375,6 +375,8 @@ Environment=VARIABLE=value
- | `VISAGE_DB_PATH` | `/var/lib/visage/faces.db` | Face embedding database |
+@@ -484,6 +484,7 @@ Environment=VARIABLE=value
  | `VISAGE_SIMILARITY_THRESHOLD` | `0.40` | Cosine similarity match threshold (0–1) |
  | `VISAGE_VERIFY_TIMEOUT_SECS` | `10` | Max seconds for a verify attempt |
-+| `VISAGE_FACE_WAIT_MS` | `0` | How long a verify keeps looking, on the same camera stream, while no face has been seen yet (lid still opening, sensor dark after resume). `pam_visage` retries such a verify anyway, but each retry restarts the camera; with a window the daemon notices the face within a frame or two. `0` = one group of frames. A face that is seen ends the verify, matched or not. Keep it below `pam_visage.so timeout=N`; the window is also capped by `VISAGE_VERIFY_TIMEOUT_SECS`. |
+ | `VISAGE_FACE_WAIT_MS` | `0` | How long a verify keeps looking, on the same camera stream, while no face has been seen yet (lid still opening, sensor dark after resume). `pam_visage` retries such a verify anyway, but each retry restarts the camera; with a window the daemon notices the face within a frame or two. `0` = one group of frames. A face that is seen ends the verify, matched or not. Keep it below `pam_visage.so timeout=N`; the window is also capped by `VISAGE_VERIFY_TIMEOUT_SECS`. |
 +| `VISAGE_ROTATE` | off | Turn frames upright before they are examined. `auto` follows the device orientation from iio-sensor-proxy (tablets and convertibles held upside down or sideways); `90`, `180`, `270` for a camera mounted turned. Without a sensor, `auto` does not rotate. |
  | `VISAGE_FRAMES_PER_VERIFY` | `3` | Frames captured per authentication |
  | `VISAGE_FRAMES_PER_ENROLL` | `5` | Frames captured per enrollment |
  | `VISAGE_WARMUP_FRAMES` | `4` | Usable frames discarded at daemon start, captured with the IR emitter active so auto-gain settles against it. Raise it if the first verify after start fails and later ones work. |
-@@ -384,6 +386,12 @@ Environment=VARIABLE=value
+@@ -493,6 +494,12 @@ Environment=VARIABLE=value
  | `VISAGE_INFERENCE_DEVICE` | `cpu` | `gpu` runs the models through OpenVINO (see [GPU inference](#gpu-inference-optional)); falls back to `cpu` if unavailable |
  | `VISAGE_CPU_THREADS` | `2` | ONNX Runtime threads per model. Around the number of physical cores is a good start; `detect_ms` and `extract_ms` in the verify timing line show the effect |
  | `VISAGE_INFERENCE_CACHE_DIR` | `gpu-cache` beside the model dir | Compiled GPU kernels, so a daemon start does not recompile both models |
@@ -1677,33 +1557,26 @@ index 6e598d7..acdbe5f 100644
  
  ### Tuning the similarity threshold
 diff --git a/packaging/nix/module.nix b/packaging/nix/module.nix
-index 64851ef..7ead846 100644
+index a736017..489fe30 100644
 --- a/packaging/nix/module.nix
 +++ b/packaging/nix/module.nix
-@@ -208,6 +208,112 @@ in
+@@ -231,6 +231,89 @@ in
        '';
      };
  
-+    faceWaitMs = lib.mkOption {
-+      type = lib.types.nullOr lib.types.ints.unsigned;
++    rotate = lib.mkOption {
++      type = lib.types.nullOr (lib.types.enum [ "off" "auto" "0" "90" "180" "270" ]);
 +      default = null;
-+      example = 2500;
++      example = "auto";
 +      description = ''
-+        How long, in milliseconds, a verification keeps looking, on the
-+        same camera stream, while no face has been seen yet. When null, the
-+        daemon uses its compiled default (0, one group of frames).
++        Turn camera frames upright before they are examined. When null, the
++        daemon uses its compiled default (off).
 +
-+        Authentication often starts before the user is in front of the
-+        camera: the lid is still opening, or the sensor is still dark after
-+        resume. `pam_visage` retries such a verification anyway, but each
-+        retry starts the camera again; with a window set, the daemon keeps
-+        reading the stream and notices the face within a frame or two. A
-+        face that is seen ends the verification, matched or not, so this
-+        never adds attempts against an enrolled face.
-+
-+        Keep it below the PAM module's budget (`pam_visage.so timeout=N`,
-+        default 3 seconds). The window is also capped by the daemon's
-+        verify timeout (`verifyTimeoutSeconds`, default 10).
++        `auto` follows the device orientation from iio-sensor-proxy, for
++        tablets and convertibles held upside down or sideways, where the face
++        detector would otherwise see the face turned and find nothing. A
++        fixed `90`, `180` or `270` is for a camera mounted turned. With no
++        sensor or no iio-sensor-proxy, `auto` does not rotate.
 +      '';
 +    };
 +
@@ -1774,31 +1647,13 @@ index 64851ef..7ead846 100644
 +      '';
 +    };
 +
-+    rotate = lib.mkOption {
-+      type = lib.types.nullOr (lib.types.enum [ "off" "auto" "0" "90" "180" "270" ]);
-+      default = null;
-+      example = "auto";
-+      description = 
-+        Turn camera frames upright before they are examined. When null, the
-+        daemon uses its compiled default (off).
-+
-+        `auto` follows the device orientation from iio-sensor-proxy, for
-+        tablets and convertibles held upside down or sideways, where the face
-+        detector would otherwise see the face turned and find nothing. A
-+        fixed `90`, `180` or `270` is for a camera mounted turned. With no
-+        sensor or no iio-sensor-proxy, `auto` does not rotate.
-+      ;
-+    };
-+
      emitter.enable = lib.mkOption {
        type = lib.types.bool;
        default = true;
-@@ -348,6 +454,22 @@ in
-         VISAGE_CPU_THREADS = toString cfg.inference.cpuThreads;
-       } // lib.optionalAttrs (cfg.inference.cacheDir != null) {
+@@ -373,6 +456,20 @@ in
          VISAGE_INFERENCE_CACHE_DIR = cfg.inference.cacheDir;
-+      } // lib.optionalAttrs (cfg.faceWaitMs != null) {
-+        VISAGE_FACE_WAIT_MS = toString cfg.faceWaitMs;
+       } // lib.optionalAttrs (cfg.faceWaitMs != null) {
+         VISAGE_FACE_WAIT_MS = toString cfg.faceWaitMs;
 +      } // lib.optionalAttrs (cfg.rotate != null) {
 +        VISAGE_ROTATE = cfg.rotate;
 +      } // lib.optionalAttrs (cfg.rejectedFaces.dir != null) {
