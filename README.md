@@ -75,7 +75,7 @@ etc/       pacman hooks and other /etc drop-ins
 patches/   libcamera, PipeWire, lpac and ModemManager patches
 kernel-fixes/  kernel driver fixes (ov8856, ipu6, hid-lenovo, iosm): package kernel-fixes-x12, repo [x12]
 arch-x12/      Arch packages rebuilt with X12 patches for repo [x12]: libcamera (rear camera), PipeWire (camera plugins)
-visage-x12/    Visage face unlock with GPU inference and face-wait (package visage-x12)
+visage-x12/    Visage 0.5.1 face unlock with tablet orientation and rejected faces (package visage-x12)
 usr/       files for /usr (boot splash theme without the end animation)
 lib/       systemd sleep hooks that install to /usr/lib/systemd/system-sleep
 home/      per-user files that install to ~/ (incl. the Hibernate, Touch Haptics and OSK Tweaks GNOME extensions)

@@ -79,13 +79,14 @@ miss, so it cannot lock you out.
 [Visage](https://github.com/sovren-software/visage) (Rust, MIT) replaced it. A daemon keeps the
 SCRFD and ArcFace ONNX models loaded and the camera open, and the PAM module asks it over D-Bus.
 
-This machine runs `visage-x12` (in `visage-x12/`): upstream Visage main, which since 2026-11-09
-includes the GPU inference, CPU threads, stop-on-match and streaming capture proposed from here
-(PRs #138, #139, #141, #142) and a PAM retry loop (#127), plus three changes on the
-[`x12-local`](https://github.com/Yury-MonZon/visage/tree/x12-local) branch: face-wait
-([#145](https://github.com/sovren-software/visage/pull/145), under review), turning frames upright
-for the device orientation ([#154](https://github.com/sovren-software/visage/issues/154)), and saving
-rejected faces (declined upstream, [#132](https://github.com/sovren-software/visage/issues/132)):
+This machine runs `visage-x12` (in `visage-x12/`): upstream Visage 0.5.1, which includes the GPU
+inference, CPU threads, stop-on-match, streaming capture and face-wait proposed from here
+(PRs #138, #139, #141, #142, #145) and a PAM retry loop (#127), plus three changes on the
+[`x12-local`](https://github.com/Yury-MonZon/visage/tree/x12-local) branch: turning frames upright
+for the device orientation ([#157](https://github.com/sovren-software/visage/pull/157), under
+review), saving rejected faces (declined upstream,
+[#132](https://github.com/sovren-software/visage/issues/132)), and a clean stop
+([#169](https://github.com/sovren-software/visage/pull/169), under review):
 
 | Change | Effect here |
 |---|---|
@@ -95,6 +96,7 @@ rejected faces (declined upstream, [#132](https://github.com/sovren-software/vis
 | `VISAGE_CPU_THREADS` | 4 instead of the fixed 2, for the CPU fallback |
 | Turns each frame upright for the device orientation (`VISAGE_ROTATE=auto`) | unlock works with the tablet upside down or sideways: upside down a face was found in 2 of 102 frames and matched at 0.07, now on the first frame at 0.53 |
 | Saves the face of every check that saw someone who did not match, with a colour photo from the webcam | `~/Pictures/LoginAttempts` |
+| Frees the GPU models before the daemon exits, not during `exit()` | no core dump on stop: the restart after every resume used to crash with a double free or SIGSEGV (5 of 21 stops), now 0 of 21 |
 
 The first check after a resume takes about 1 s while the camera starts.
 
@@ -173,7 +175,11 @@ visage status
   iio-sensor-proxy (the service GNOME rotates the screen with) once at start and turns every frame
   upright before examining it; in all four orientations a check matches on its first frame in
   about 0.46 s, also right after resume. It claims once rather than per check because a claim takes
-  0.8 to 2.2 s while the sensor hub starts. GNOME holds no claim in laptop mode, so the
+  0.8 to 2.2 s while the sensor hub starts. The lock screen asks for a check about a millisecond
+  after the daemon restarts on resume, before the first reading, so a check that finds no reading
+  yet waits for it (at most 2 s; measured 2 to 3 ms). Without that wait the first unlock after
+  every resume failed with the tablet upside down and only the retry matched. Without an
+  accelerometer nothing waits. GNOME holds no claim in laptop mode, so the
   accelerometer then keeps sampling at 10 Hz for Visage: iio-sensor-proxy wakes about 1.4 times a
   second, and package power with and without it was the same within about 30 mW.
 
@@ -241,8 +247,8 @@ checks matched in every case tested (threshold 0.40):
 | Other glasses | 0.77 to 0.83 |
 | No glasses | 0.71 to 0.84 |
 
-Portrait (tablet) unlock has not been tested with Visage yet. Howdy needed `rotate = 1` for
-it, because the bezel camera always captures in landscape.
+Portrait and upside-down unlock work through `VISAGE_ROTATE=auto` (see "Tablet orientation"
+above); the bezel camera always captures in landscape, which is why Howdy needed `rotate = 1`.
 
 **PAM wiring.** Lines are tagged `# visage-face`:
 
@@ -279,7 +285,10 @@ General rule this taught: on Arch/CachyOS, keep custom overrides under `/etc/...
 
 **Debugging.** `journalctl -u visaged` logs the similarity score and the reason for every
 failed check ("no face detected", liveness), and a `verify timing` line per check:
-`capture_ms`, `detect_ms`, `extract_ms`, and `bursts` (how many frame groups the face-wait used).
+`capture_ms`, `detect_ms`, `extract_ms`, `bursts` (how many frame groups the face-wait used) and
+`rotation_deg`. Since 0.5.1 every check also logs one `visage-auth-outcome` line, which
+`sudo visage stats` reads back: the face-unlock success rate over the last 28 days, why each failed
+attempt failed, and the time to unlock.
 
 **Undo.** Remove the `# visage-face` lines and `inference.conf`, then
 `sudo systemctl disable --now visaged visage-resume` and `sudo pacman -R visage-x12`
