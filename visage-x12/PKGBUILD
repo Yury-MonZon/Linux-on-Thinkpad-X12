@@ -1,7 +1,9 @@
 # Visage for the ThinkPad X12: upstream main (sovren-software/visage, which now has CPU threads,
 # stop-on-match, streaming capture, OpenVINO GPU inference and the PAM retry loop) plus, combined in
 # visage-x12.patch: face-wait (upstream PR #145), saving rejected faces (upstream declined it, #132)
-# and VISAGE_ROTATE (frames turned upright for the device orientation, upstream issue #154).
+# and VISAGE_ROTATE (frames turned upright for the device orientation, upstream issue #154), and a
+# clean stop: the engine frees its GPU models before the daemon exits, not during exit(), where
+# OpenVINO's GPU plugin crashed with a double free or SIGSEGV on about one stop in four.
 # The patch is `git diff 78f70f8 x12-local` of github.com/Yury-MonZon/visage. Built with the
 # OpenVINO feature.
 # Packaging follows the AUR `visage` package (maintainer SelfRef), which it replaces; the D-Bus
@@ -10,7 +12,7 @@
 pkgname=visage-x12
 _commit=78f70f825d9e704cca4303866e5c364f5f865508
 pkgver=0.4.0.r45.78f70f8
-pkgrel=3
+pkgrel=4
 pkgdesc='Visage face authentication with GPU inference (OpenVINO) and face-wait, X12 build'
 arch=('x86_64')
 url='https://github.com/sovren-software/visage'

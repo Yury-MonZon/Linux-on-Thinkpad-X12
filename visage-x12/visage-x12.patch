@@ -464,7 +464,7 @@ index 4e74f3d..4e758bb 100644
          })
          .to_string())
 diff --git a/crates/visaged/src/engine.rs b/crates/visaged/src/engine.rs
-index 7d9d999..c58efe0 100644
+index 7d9d999..663d487 100644
 --- a/crates/visaged/src/engine.rs
 +++ b/crates/visaged/src/engine.rs
 @@ -48,6 +48,9 @@ pub struct EnrollResult {
@@ -477,7 +477,7 @@ index 7d9d999..c58efe0 100644
      /// Reserved for v3: surface capture quality metadata to callers without a schema change.
      #[allow(dead_code)]
      pub best_quality: f32,
-@@ -70,6 +73,11 @@ enum EngineRequest {
+@@ -70,10 +73,18 @@ enum EngineRequest {
          threshold: f32,
          frames_count: usize,
          timeout: std::time::Duration,
@@ -489,7 +489,14 @@ index 7d9d999..c58efe0 100644
          liveness_enabled: bool,
          liveness_min_displacement: f32,
          reply: oneshot::Sender<Result<VerifyResult, EngineError>>,
-@@ -159,12 +167,15 @@ impl EngineHandle {
+     },
++    /// Stop the engine: release the camera and the models on the engine
++    /// thread, then answer. See `EngineHandle::shutdown`.
++    Shutdown { reply: oneshot::Sender<()> },
+ }
+ 
+ /// Longest edge of an emitted preview frame, in pixels.
+@@ -159,12 +170,15 @@ impl EngineHandle {
      }
  
      /// Request verification: capture frames, detect, extract, compare against gallery.
@@ -505,7 +512,7 @@ index 7d9d999..c58efe0 100644
          liveness_enabled: bool,
          liveness_min_displacement: f32,
      ) -> Result<VerifyResult, EngineError> {
-@@ -175,6 +186,8 @@ impl EngineHandle {
+@@ -175,6 +189,8 @@ impl EngineHandle {
                  threshold,
                  frames_count,
                  timeout,
@@ -514,7 +521,42 @@ index 7d9d999..c58efe0 100644
                  liveness_enabled,
                  liveness_min_displacement,
                  reply: reply_tx,
-@@ -297,6 +310,8 @@ pub fn spawn_engine(
+@@ -183,6 +199,26 @@ impl EngineHandle {
+             .map_err(|_| EngineError::ChannelClosed)?;
+         reply_rx.await.map_err(|_| EngineError::ChannelClosed)?
+     }
++
++    /// Stop the engine thread and wait until it has released the camera and
++    /// the models.
++    ///
++    /// Call this before `main` returns. Without it the engine thread frees the
++    /// models only once the last handle is dropped, while the main thread is
++    /// already in `exit()` running library destructors. With OpenVINO on the
++    /// GPU that frees a compiled model against an OpenCL runtime that is being
++    /// torn down at the same moment: the daemon then dies on SIGTERM with a
++    /// double free (SIGABRT) or a SIGSEGV instead of exiting cleanly.
++    ///
++    /// A request already queued or running finishes first.
++    pub async fn shutdown(&self) -> Result<(), EngineError> {
++        let (reply_tx, reply_rx) = oneshot::channel();
++        self.tx
++            .send(EngineRequest::Shutdown { reply: reply_tx })
++            .await
++            .map_err(|_| EngineError::ChannelClosed)?;
++        reply_rx.await.map_err(|_| EngineError::ChannelClosed)
++    }
+ }
+ 
+ /// Spawn the engine on a dedicated OS thread.
+@@ -271,6 +307,7 @@ pub fn spawn_engine(
+             let mut consecutive_failures: u32 = 0;
+ 
+             tracing::info!("engine thread started");
++            let mut shutdown_reply = None;
+             while let Some(req) = rx.blocking_recv() {
+                 let broken = match req {
+                     EngineRequest::Enroll {
+@@ -297,6 +334,8 @@ pub fn spawn_engine(
                          threshold,
                          frames_count,
                          timeout,
@@ -523,7 +565,7 @@ index 7d9d999..c58efe0 100644
                          liveness_enabled,
                          liveness_min_displacement,
                          reply,
-@@ -311,6 +326,8 @@ pub fn spawn_engine(
+@@ -311,6 +350,8 @@ pub fn spawn_engine(
                              threshold,
                              frames_count,
                              deadline,
@@ -532,7 +574,36 @@ index 7d9d999..c58efe0 100644
                              liveness_enabled,
                              liveness_min_displacement,
                          );
-@@ -548,6 +565,11 @@ struct VerifyTiming {
+@@ -318,6 +359,10 @@ pub fn spawn_engine(
+                         let _ = reply.send(result);
+                         broken
+                     }
++                    EngineRequest::Shutdown { reply } => {
++                        shutdown_reply = Some(reply);
++                        break;
++                    }
+                 };
+ 
+                 // --- Self-heal: re-open the camera after repeated broken captures ---
+@@ -348,7 +393,17 @@ pub fn spawn_engine(
+                     consecutive_failures = 0;
+                 }
+             }
++            // Release the models and the camera here, on this thread, before
++            // answering a shutdown request: `main` waits for the answer so that
++            // nothing is freed after the process has started to exit.
++            drop(detector);
++            drop(recognizer);
++            drop(camera);
++            drop(emitter);
+             tracing::info!("engine thread exiting");
++            if let Some(reply) = shutdown_reply {
++                let _ = reply.send(());
++            }
+         })
+         .expect("failed to spawn engine thread");
+ 
+@@ -548,6 +603,11 @@ struct VerifyTiming {
      extract_n: usize,
      frames: usize,
      dark_skipped: usize,
@@ -544,7 +615,7 @@ index 7d9d999..c58efe0 100644
  }
  
  impl VerifyTiming {
-@@ -561,6 +583,8 @@ impl VerifyTiming {
+@@ -561,6 +621,8 @@ impl VerifyTiming {
              extract_n: 0,
              frames: 0,
              dark_skipped: 0,
@@ -553,7 +624,7 @@ index 7d9d999..c58efe0 100644
          }
      }
  }
-@@ -579,6 +603,8 @@ impl Drop for VerifyTiming {
+@@ -579,6 +641,8 @@ impl Drop for VerifyTiming {
              other_ms = other.as_millis() as u64,
              frames = self.frames,
              dark_skipped = self.dark_skipped,
@@ -562,7 +633,7 @@ index 7d9d999..c58efe0 100644
              "verify timing"
          );
      }
-@@ -697,7 +723,9 @@ enum Step {
+@@ -697,7 +761,9 @@ enum Step {
  ///   not.
  /// - One that saw no face fails with [`Step::NoFace`], or with
  ///   [`Step::NoUsableFrames`] when every frame was dark (which the engine
@@ -573,7 +644,7 @@ index 7d9d999..c58efe0 100644
  /// - A match with liveness off decides at once: nothing else can change the
  ///   outcome (see [`frame_work`]). With liveness on the verify reads all its
  ///   frames, because the landmark check needs every one.
-@@ -708,11 +736,19 @@ struct FrameBudget {
+@@ -708,11 +774,19 @@ struct FrameBudget {
      attempts: usize,
      face_seen: bool,
      matched: bool,
@@ -594,7 +665,7 @@ index 7d9d999..c58efe0 100644
          Self {
              frames_per_verify,
              liveness_enabled,
-@@ -720,21 +756,45 @@ impl FrameBudget {
+@@ -720,21 +794,45 @@ impl FrameBudget {
              attempts: 0,
              face_seen: false,
              matched: false,
@@ -641,7 +712,7 @@ index 7d9d999..c58efe0 100644
                  self.face_seen = true;
                  self.matched |= matched;
              }
-@@ -749,7 +809,10 @@ impl FrameBudget {
+@@ -749,7 +847,10 @@ impl FrameBudget {
              Step::Continue
          } else if self.face_seen {
              Step::Decide
@@ -653,7 +724,7 @@ index 7d9d999..c58efe0 100644
              Step::NoUsableFrames
          } else {
              Step::NoFace
-@@ -762,6 +825,8 @@ impl FrameBudget {
+@@ -762,6 +863,8 @@ impl FrameBudget {
  struct Evidence {
      best: Option<MatchResult>,
      best_quality: f32,
@@ -662,7 +733,7 @@ index 7d9d999..c58efe0 100644
      landmark_sequence: Vec<[(f32, f32); 5]>,
  }
  
-@@ -810,6 +875,7 @@ fn examine_frame(
+@@ -810,6 +913,7 @@ fn examine_frame(
          if is_better {
              evidence.best_quality = face.confidence;
              evidence.best = Some(result);
@@ -670,7 +741,7 @@ index 7d9d999..c58efe0 100644
          }
      }
  
-@@ -834,10 +900,13 @@ fn run_verify(
+@@ -834,10 +938,13 @@ fn run_verify(
      threshold: f32,
      frames_count: usize,
      deadline: std::time::Instant,
@@ -684,7 +755,7 @@ index 7d9d999..c58efe0 100644
  
      if std::time::Instant::now() > deadline {
          return Err(EngineError::VerifyTimeout);
-@@ -847,10 +916,12 @@ fn run_verify(
+@@ -847,10 +954,12 @@ fn run_verify(
          return Err(EngineError::NoUsableFrames);
      }
  
@@ -698,7 +769,7 @@ index 7d9d999..c58efe0 100644
  
      activate_emitter(emitter);
      let t_stream = std::time::Instant::now();
-@@ -868,6 +939,16 @@ fn run_verify(
+@@ -868,6 +977,16 @@ fn run_verify(
              FrameSeen::Dark
          } else {
              timing.frames += 1;
@@ -715,7 +786,7 @@ index 7d9d999..c58efe0 100644
              match examine_frame(
                  frame,
                  budget.work(),
-@@ -886,7 +967,16 @@ fn run_verify(
+@@ -886,7 +1005,16 @@ fn run_verify(
              }
          };
  
@@ -733,7 +804,7 @@ index 7d9d999..c58efe0 100644
              Step::Continue => return ControlFlow::Continue(()),
              Step::Decide => Some(Ok(())),
              Step::NoFace => Some(Err(EngineError::NoFaceDetected)),
-@@ -956,8 +1046,14 @@ fn run_verify(
+@@ -956,8 +1084,14 @@ fn run_verify(
          }
      }
  
@@ -748,7 +819,7 @@ index 7d9d999..c58efe0 100644
          best_quality: evidence.best_quality,
      })
  }
-@@ -1044,7 +1140,7 @@ mod tests {
+@@ -1044,7 +1178,7 @@ mod tests {
      /// cannot change the outcome.
      #[test]
      fn a_match_without_liveness_decides_at_once() {
@@ -757,7 +828,7 @@ index 7d9d999..c58efe0 100644
          assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
          assert_eq!(b.record(FrameSeen::Face { matched: true }), Step::Decide);
      }
-@@ -1053,7 +1149,7 @@ mod tests {
+@@ -1053,7 +1187,7 @@ mod tests {
      /// keeps the verify reading, detection only, to the end of its frames.
      #[test]
      fn a_match_with_liveness_reads_all_its_frames() {
@@ -766,7 +837,7 @@ index 7d9d999..c58efe0 100644
          assert_eq!(b.record(FrameSeen::Face { matched: true }), Step::Continue);
          assert_eq!(b.work(), FrameWork::LandmarksOnly);
          assert_eq!(b.record(FrameSeen::Face { matched: true }), Step::Continue);
-@@ -1064,7 +1160,7 @@ mod tests {
+@@ -1064,7 +1198,7 @@ mod tests {
      /// as it did after a burst: a later frame may still match.
      #[test]
      fn a_rejected_face_decides_when_the_frames_run_out() {
@@ -775,7 +846,7 @@ index 7d9d999..c58efe0 100644
          assert_eq!(b.record(FrameSeen::Face { matched: false }), Step::Continue);
          assert_eq!(b.work(), FrameWork::Full);
          assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
-@@ -1073,10 +1169,75 @@ mod tests {
+@@ -1073,10 +1207,75 @@ mod tests {
  
      #[test]
      fn no_face_in_any_frame_fails_as_no_face() {
@@ -797,8 +868,8 @@ index 7d9d999..c58efe0 100644
 +        }
 +        assert_eq!(b.record(FrameSeen::NoFace), Step::NoFace);
 +        b.restart();
-+        assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
-+        assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
+         assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
+         assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
 +        assert_eq!(b.record(FrameSeen::Face { matched: false }), Step::Continue);
 +        assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
 +        assert_eq!(b.record(FrameSeen::NoFace), Step::Decide);
@@ -814,7 +885,7 @@ index 7d9d999..c58efe0 100644
 +        for _ in 0..2 {
 +            assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
 +        }
-+        assert_eq!(b.record(FrameSeen::NoFace), Step::NoFace);
+         assert_eq!(b.record(FrameSeen::NoFace), Step::NoFace);
 +        b.restart();
 +        assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
 +        assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
@@ -829,8 +900,8 @@ index 7d9d999..c58efe0 100644
 +    #[test]
 +    fn without_a_window_a_late_face_decides_with_the_group() {
 +        let mut b = FrameBudget::new(3, true, false);
-         assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
-         assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
++        assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
++        assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
 +        assert_eq!(b.record(FrameSeen::Face { matched: true }), Step::Decide);
 +    }
 +
@@ -843,7 +914,7 @@ index 7d9d999..c58efe0 100644
 +        for _ in 0..2 {
 +            assert_eq!(b.record(FrameSeen::NoFace), Step::Continue);
 +        }
-         assert_eq!(b.record(FrameSeen::NoFace), Step::NoFace);
++        assert_eq!(b.record(FrameSeen::NoFace), Step::NoFace);
 +        b.restart();
 +        for _ in 0..8 {
 +            assert_eq!(b.record(FrameSeen::Dark), Step::Continue);
@@ -852,7 +923,7 @@ index 7d9d999..c58efe0 100644
      }
  
      /// Dark frames count as attempts, bounded at three per wanted frame, the
-@@ -1085,13 +1246,13 @@ mod tests {
+@@ -1085,13 +1284,13 @@ mod tests {
      /// broken camera.
      #[test]
      fn dark_frames_are_bounded_like_a_capture_burst() {
@@ -869,7 +940,7 @@ index 7d9d999..c58efe0 100644
              assert_eq!(b.record(FrameSeen::Dark), Step::Continue);
          }
 diff --git a/crates/visaged/src/main.rs b/crates/visaged/src/main.rs
-index ffb802c..eba7b07 100644
+index ffb802c..e394bff 100644
 --- a/crates/visaged/src/main.rs
 +++ b/crates/visaged/src/main.rs
 @@ -8,7 +8,9 @@ mod config;
@@ -882,12 +953,14 @@ index ffb802c..eba7b07 100644
  mod store;
  
  use config::Config;
-@@ -66,11 +68,14 @@ async fn main() -> Result<()> {
+@@ -66,11 +68,16 @@ async fn main() -> Result<()> {
      // 4. Register D-Bus service on system bus (or session bus in development mode).
      //    Set VISAGE_SESSION_BUS=1 to use the session bus without elevated privileges.
      let session_bus = config.session_bus;
 +    let rotate_auto = config.rotate == orientation::RotateMode::Auto;
 +    let device_rotation = orientation::DeviceRotation::default();
++    // Kept so `main` can stop the engine on shutdown, below.
++    let engine_ctl = engine.clone();
      let state = Arc::new(Mutex::new(AppState {
          config,
          engine,
@@ -897,7 +970,7 @@ index ffb802c..eba7b07 100644
      }));
  
      let service = VisageService { state };
-@@ -85,6 +90,12 @@ async fn main() -> Result<()> {
+@@ -85,6 +92,12 @@ async fn main() -> Result<()> {
      .build()
      .await?;
  
@@ -910,6 +983,22 @@ index ffb802c..eba7b07 100644
      let bus_name = if session_bus { "session" } else { "system" };
      tracing::info!(
          bus = bus_name,
+@@ -108,5 +121,15 @@ async fn main() -> Result<()> {
+     }
+     tracing::info!("visaged shutting down");
+ 
++    // Stop the engine before returning, so the models are freed before the
++    // process exits and not during it (see `EngineHandle::shutdown`). Bounded,
++    // so a verify that hangs cannot hold `systemctl stop` until systemd's own
++    // timeout.
++    match tokio::time::timeout(std::time::Duration::from_secs(10), engine_ctl.shutdown()).await {
++        Ok(Ok(())) => tracing::info!("engine stopped"),
++        Ok(Err(e)) => tracing::warn!(error = %e, "engine was already gone"),
++        Err(_) => tracing::warn!("engine did not stop within 10 s; exiting anyway"),
++    }
++
+     Ok(())
+ }
 diff --git a/crates/visaged/src/orientation.rs b/crates/visaged/src/orientation.rs
 new file mode 100644
 index 0000000..96b0d4f
